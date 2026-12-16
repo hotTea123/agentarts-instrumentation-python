@@ -10,8 +10,10 @@
 |---|---|
 | `exporter.buffer` | `BufferedOtlpExporter`：双限（条数/字节）有界队列 + 后台批量发送 + 指数退避重试，业务线程永不阻塞 |
 | `exporter.otlp` | 官方 OTLP gRPC/HTTP exporter 构建（RPC 超时、TLS/plaintext 推断） |
-| `exporter.transform` | `TransformingSpanExporter`：copy-on-export 投影包装（克隆上做投影，原 span 不受影响，投影异常回退导出原 span） |
+| `exporter.otlp_metrics` | 官方 OTLP metric exporter 构建（AOM 指标通道；TLS/plaintext 推断同 trace） |
+| `exporter.transform` | `TransformingSpanExporter`：copy-on-export 投影包装（克隆上做投影，原 span 不受影响，投影异常回退导出原 span）；可选 `on_span` / `on_shutdown` 指标钩子 |
 | `projection` | 通用投影管线（属性注入 → 派生 → drop → rename → truncate）+ 派生注册表 |
+| `metrics` | 指标通道：`WindowGaugeMetrics`（全部指标为窗口 Gauge、空 unit，采集周期即窗口边界）、`MetricPipeline`（私有 MeterProvider + 周期采集器 + 官方 exporter 的去 exemplar 薄包装）+ 指标派生注册表 |
 | `semconv` | AgentArts 平台 `gen_ai.*` 语义键 |
 | `internal.credentials` | AgentArts 官方接入凭证解析（环境变量 / .env 文件） |
 | `internal.inject` | 通用 .pth 注入工具 + 延迟 import 补丁机制 |

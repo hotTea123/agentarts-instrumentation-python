@@ -4,9 +4,30 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def _reject_control_characters(value: dict[str, str]) -> dict[str, str]:
+    """Reject control characters (incl. CRLF) in header keys/values.
+
+    gRPC metadata rejects invalid keys at a lower level anyway, but
+    HTTP channel behavior with CR/LF in values depends on the
+    underlying library; rejecting here minimizes the attack surface.
+    """
+    for key, header_value in value.items():
+        for text, label in ((key, "key"), (header_value, "value")):
+            if any(ord(char) < 32 for char in str(text)):
+                raise ValueError(
+                    f"headers {label} contains control characters (CRLF injection risk): {key!r}"
+                )
+    return value
+
+
+#: Header map passed straight to the transport; validated once for every
+#: config model that carries headers (trace channel, metric channel).
+Headers = Annotated[dict[str, str], AfterValidator(_reject_control_characters)]
 
 
 class Projection(BaseModel):
@@ -45,6 +66,37 @@ class Projection(BaseModel):
     rename: dict[str, str] = Field(default_factory=dict)
     service_name: str = ""
     skill_path_patterns: list[str] = Field(default_factory=lambda: ["SKILL.md", "skills"])
+
+
+class MetricsConfig(BaseModel):
+    """Metric (AOM) channel config — a second, independent OTLP channel.
+
+    AgentArts receives metrics on a different backend than traces (AOM vs
+    APM), with its own endpoint, token and headers, so nothing here is
+    shared with the trace ``ExporterConfig``.
+
+    Attributes:
+        endpoint: Metric OTLP endpoint. HTTP needs a full URL (including
+            ``/v1/metrics``); gRPC takes ``host:port`` or a URL form
+            (the AgentArts access guide issues an ``https://`` host).
+        protocol: OTLP transport; the platform publishes a gRPC channel.
+        headers: Auth and custom headers, passed straight to the
+            official exporter. gRPC metadata keys must be lowercase
+            (measured: mixed case is rejected by gRPC core).
+        attributes: Static dimensions added to every data point
+            (``gen_ai.resource.id`` and friends).
+        export_interval_ms: Collection cycle of the periodic reader; also
+            the window length of the window gauges (counts are snapshotted
+            and zeroed on every collection).
+        export_timeout_ms: Per-export timeout of the official exporter.
+    """
+
+    endpoint: str = Field(min_length=1)
+    protocol: Literal["grpc", "http"] = "grpc"
+    headers: Headers = Field(default_factory=dict)
+    attributes: dict[str, str] = Field(default_factory=dict)
+    export_interval_ms: int = Field(default=60000, ge=1000)
+    export_timeout_ms: int = Field(default=30000, ge=100)
 
 
 class ExporterConfig(BaseModel):
@@ -99,12 +151,14 @@ class ExporterConfig(BaseModel):
             within the 30s RPC timeout on slow gateways).
         export_timeout_ms: Drain timeout for shutdown/force_flush,
             aligned with the openjiuwen main stack semantics.
+        metrics: Metric channel config; ``None`` disables metrics.
     """
 
     endpoint: str = Field(min_length=1)
     protocol: Literal["grpc", "http"] = "http"
-    headers: dict[str, str] = Field(default_factory=dict)
+    headers: Headers = Field(default_factory=dict)
     projection: Projection | None = None
+    metrics: MetricsConfig | None = None
     queue_size: int = Field(default=4096, ge=1)
     queue_max_bytes: int = Field(default=134217728, ge=1024)
     batch_size: int = Field(default=32, ge=1)
@@ -113,21 +167,3 @@ class ExporterConfig(BaseModel):
     otlp_timeout_ms: int = Field(default=30000, ge=100)
     export_attempts: int = Field(default=5, ge=1)
     export_timeout_ms: int = Field(default=5000, ge=100)
-
-    @field_validator("headers")
-    @classmethod
-    def _reject_control_characters(cls, value: dict[str, str]) -> dict[str, str]:
-        """Reject control characters (incl. CRLF) in header keys/values.
-
-        gRPC metadata rejects invalid keys at a lower level anyway, but
-        HTTP channel behavior with CR/LF in values depends on the
-        underlying library; rejecting here minimizes the attack surface.
-        """
-        for key, header_value in value.items():
-            for text, label in ((key, "key"), (header_value, "value")):
-                if any(ord(char) < 32 for char in str(text)):
-                    raise ValueError(
-                        f"headers {label} contains control characters "
-                        f"(CRLF injection risk): {key!r}"
-                    )
-        return value

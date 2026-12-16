@@ -91,7 +91,7 @@ openjiuwen 场景中，skill 加载/使用表现为**读取 `SKILL.md` 或 skill
 |---|---|
 | `skill.released` 事件 / `skill_complete` 形态 | openjiuwen 无显式"释放 skill"动作可识别；v1 不派生；待 agent-core 产出 skill 生命周期事件后再补 |
 | `MEMORY` span 类型 | openjiuwen 无 memory 服务 span 来源；暂不派生 |
-| 指标项（平台表 9/10：`gen_ai.skill.call.count` / `gen_ai.skill.duration` / `gen_ai.usage.status`、`total.requests`、`client.operation.duration`、TTFT Histogram 等——13 项加必填维度） | 超出 SDK v0.1 范围（仅 trace）；平台"用户趋势 / QPS / TTFT 分布 / skill 成功率"等指标看板需后续迭代补指标上报。仅 trace 上报即可用的有：调用链、会话分析、token 用量与工具分析（从 trace 属性计算的部分），以及调用链层面的 skill 展示 |
+| 指标项（平台旧规范表 9/10：`gen_ai.skill.call.count` / `gen_ai.skill.duration` / `gen_ai.total.requests`、`total.requests`、`client.operation.duration`、TTFT Histogram 等） | 旧规范指标不再上报；已实现平台新规范的 7 项（§4.3.10；指标通道见 design.md §4.7） |
 
 ### 4.3.7 preset 裁剪（框架命名空间整体裁剪 + 轨迹协议专属 span；2026-11-17 实测修订）
 
@@ -181,6 +181,53 @@ ERROR"；实测（trace c2acd7**[已脱敏]**：web_search 失败 → fetch_webp
   仍能发现子 span 退化）；已为 ERROR 的根绝不覆盖。
 
 多根 trace 上由先到达的第一个 AGENT span 消费（与 token/input 聚合器同一限制）。
+
+### 4.3.10 指标派生（指标通道；design.md §4.7）
+
+输入是**投影后的克隆**（平台语义已齐备）；7 个指标全部是窗口 Gauge，值只含本采集周期
+（默认 60 秒）。指标名在 AOM 原样存储（空 unit，见 design.md §4.7）。
+
+公共 label（每个数据点都带，来自 `MetricsConfig.attributes`）：`env`、`namespace`、`app_name`、
+`agent_name` 必填，`region`、`agent_version`、`tenant_id` 可选。
+
+| 指标 | 窗口值 | 产生自 | 调用 label |
+|---|---|---|---|
+| `genai_call_count` | 调用数 | AGENT / LLM / TOOL span 各 +1 | `gen_ai_operation_type`、`gen_ai_operation_name`、`provider`、`target_name` |
+| `genai_call_errors_count` | status=ERROR 的调用数 | 同上 | 同上 + `error_type` |
+| `genai_call_duration_seconds_sum` | Σ span 时长（秒） | 同上 | 同 `genai_call_count` |
+| `genai_call_seconds_bucket` | 窗口内累计分桶 | 同上 | 同上 + `le` |
+| `genai_time_to_first_token_seconds_sum` | Σ TTFT（秒） | LLM 且有 TTFT 属性 | 同 `genai_call_count` |
+| `genai_time_to_first_token_seconds_bucket` | 窗口内累计分桶 | 同上 | 同上 + `le` |
+| `genai_token_usage_count` | token 数 | LLM | `gen_ai_operation_type`、`provider`、`target_name`、`usage_type`（不带 `gen_ai_operation_name`） |
+
+span → label：
+
+| `gen_ai.span.kind` | `gen_ai_operation_type` | `gen_ai_operation_name` | `provider` | `target_name` |
+|---|---|---|---|---|
+| AGENT | `agent` | `invoke_agent` | 不写 | 不写 |
+| LLM | `llm` | `chat` | `gen_ai.provider.name`（等于 `gen_ai.system` 即宿主回退值时不写） | `gen_ai.model.id` → `gen_ai.response.model` → `gen_ai.request.model` |
+| TOOL | `tool` | `execute_tool` | 不写 | `gen_ai.tool.name` |
+| retrieval / STEP / WORKFLOW / 其他 | 不产出 | | | |
+
+规则：
+
+- 分桶边界（秒）：`0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92` + `+Inf`；窗口内累计（`le` 语义：一次观测计入所有"边界 ≥ 观测值"的桶），跨窗口由 `sum_over_time` 累加；
+- `error_type`：`error.type`（宿主写的异常类名 / `ToolReportedFailure`）→ 关键字映射（`timeout` / `rate_limit` / `content_blocked` / `invalid_request` / `internal_error` / `tool_error`）→ 映射不到或没有该属性时看 status 描述 → 按类型兜底（tool → `tool_error`、llm → `model_error`、agent → `unknown`）；
+- `usage_type`：`input` / `output` / `cache_read` / `cache_creation`；值为 0 的不产出；
+- 失败 = 克隆 status 为 ERROR（根状态升级已生效）；token 只从 LLM span 累加——AGENT 根上的聚合值是同一批 token；
+- 被 preset 过滤 / transform 异常回退的 span 不计；每指标 label 组合上限 1024，超出丢弃并告警一次；
+- 指标从 span 派生：宿主若开采样会少计。
+
+查询模型（PromQL，按 `gen_ai_operation_type` 分组）：
+
+```promql
+sum by(env, namespace, app_name, gen_ai_operation_type, provider, target_name)(
+  sum_over_time(genai_call_count{gen_ai_operation_type=~"agent|llm|tool|retrieval"}[5m]))
+```
+
+指标名与 label 名集中为 `agentarts_instrumentation.semconv` 常量。平台看板按哪些名字从 AOM 取数
+尚未对接（看板请求里的 `application_tokens_total` / `model_use_times` 在 AOM 里不存在，是 AgentArts
+侧的逻辑名）；对接时只改常量。
 
 ## 附录 B：外部规范引用
 

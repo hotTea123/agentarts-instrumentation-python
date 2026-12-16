@@ -69,6 +69,23 @@ agentarts-instrumentation-inject
 | `agentarts_agent_name` | 调用链详情展示名（可选，写入 `gen_ai.agent.name`；不设时等于 `agent_resource_id`） |
 | `agentarts_agentops_apm_exporter_endpoint` | 接入网关（可选，默认 cn-southwest-2） |
 | `agentarts_agentops_otel_agent_apm_enable` | 显式 `false/0/off` 关闭上报 |
+| `agentarts_agentops_aom_exporter_endpoint` | 指标接入地址（可选；与下面各项配齐才启用指标上报） |
+| `agentarts_agentops_aom_access_code` | 指标上报鉴权码（接入信息里的 `aom_access_code`） |
+| `agentarts_agentops_aom_prometheus_id` | Prometheus 实例 ID（接入信息里的 `aom_prom_id`） |
+| `agentarts_project_id` | 华为云项目 ID（指标 header `projectid` 用） |
+| `agentarts_agentops_otel_agent_aom_enable` | 显式 `false/0/off` 关闭指标上报 |
+| `agentarts_deploy_env` / `agentarts_namespace` / `agentarts_app_name` | 指标必填 label `env` / `namespace` / `app_name`（缺任一不开指标） |
+| `agentarts_region` / `agentarts_agent_version` / `agentarts_tenant_id` | 指标可选 label `region` / `agent_version` / `tenant_id`（不设则不带） |
+
+> 指标凭证的变量名与 DSH 探针的接入键名一致；凭证四项 + 必填 label 三项配齐才启用指标，
+> 缺一或未配则只上报 trace（stderr 提示缺项）。
+
+## 指标上报
+
+探针在 trace 导出链路上顺带上报指标（不新增埋点、不新增宿主 patch）：7 个指标全部是时间窗口
+Gauge（每个采集周期 60 秒一个值），经私有 `MeterProvider` + OTLP gRPC 发到 AOM（与 trace 的
+APM 通道相互独立）。指标、label 与计数口径见
+[语义映射规范 §4.3.10](https://github.com/huaweicloud/agentarts-instrumentation-python/blob/openjiuwen/openjiuwen/docs/agentarts-semantics.md)。
 
 ## 环境要求
 

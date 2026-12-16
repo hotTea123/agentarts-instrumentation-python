@@ -52,13 +52,23 @@ from pathlib import Path
 from agentarts_instrumentation.internal.credentials import (
     DEFAULT_ENDPOINT,
     ENV_AGENT_NAME,
+    ENV_AGENT_VERSION,
+    ENV_AOM_ENABLE,
     ENV_APM_ENABLE,
+    ENV_APP_NAME,
+    ENV_DEPLOY_ENV,
     ENV_DOMAIN_ID,
     ENV_ENDPOINT,
     ENV_FILE,
+    ENV_METRIC_ENDPOINT,
+    ENV_METRIC_PROM_ID,
+    ENV_METRIC_TOKEN,
+    ENV_NAMESPACE,
     ENV_PROJECT_ID,
+    ENV_REGION,
     ENV_RESOURCE_ID,
     ENV_RESOURCE_TYPE,
+    ENV_TENANT_ID,
     ENV_TOKEN,
     ENV_USER_ID,
     _load_settings,
@@ -73,6 +83,15 @@ from agentarts_instrumentation.internal.inject import (
 )
 from agentarts_instrumentation.internal.inject import (
     remove_pth as _remove_pth_generic,
+)
+from agentarts_instrumentation.semconv import (
+    L_AGENT_NAME,
+    L_AGENT_VERSION,
+    L_APP_NAME,
+    L_ENV,
+    L_NAMESPACE,
+    L_REGION,
+    L_TENANT_ID,
 )
 
 _PTH_NAME = "agentarts_instrumentation_openjiuwen_inject.pth"
@@ -100,6 +119,63 @@ def _default_env_file() -> str:
     ``agentarts_env_file`` when that is set.
     """
     return str(Path.home() / ".jiuwenswarm" / "config" / ".env")
+
+
+_DISABLED = ("false", "0", "no", "off")
+
+
+def _metrics_configurable(settings: dict[str, str]) -> bool:
+    """Whether the metric (AOM) channel is switched on and fully configured."""
+    if settings.get(ENV_AOM_ENABLE, "").lower() in _DISABLED:
+        return False
+    return all(
+        settings.get(name)
+        for name in (
+            ENV_METRIC_ENDPOINT,
+            ENV_METRIC_TOKEN,
+            ENV_PROJECT_ID,
+            ENV_METRIC_PROM_ID,
+            ENV_DEPLOY_ENV,
+            ENV_NAMESPACE,
+            ENV_APP_NAME,
+        )
+    )
+
+
+def _metrics_config(settings: dict[str, str], agent_id: str):
+    """``MetricsConfig`` for the AOM channel, or None when it stays off.
+
+    Import-light on purpose: the config model is imported on first use
+    (host init time), not at .pth time.
+    """
+    if not _metrics_configurable(settings):
+        return None
+    from agentarts_instrumentation import MetricsConfig
+
+    attributes = {
+        L_ENV: settings[ENV_DEPLOY_ENV],
+        L_NAMESPACE: settings[ENV_NAMESPACE],
+        L_APP_NAME: settings[ENV_APP_NAME],
+        L_AGENT_NAME: settings.get(ENV_AGENT_NAME) or agent_id,
+    }
+    for label, name in (
+        (L_REGION, ENV_REGION),
+        (L_AGENT_VERSION, ENV_AGENT_VERSION),
+        (L_TENANT_ID, ENV_TENANT_ID),
+    ):
+        if settings.get(name):
+            attributes[label] = settings[name]
+    return MetricsConfig(
+        endpoint=settings[ENV_METRIC_ENDPOINT],
+        protocol="grpc",
+        # gRPC metadata keys must be lowercase (the DSH probe's header form).
+        headers={
+            "authorization": f"Bearer {settings[ENV_METRIC_TOKEN]}",
+            "projectid": settings[ENV_PROJECT_ID],
+            "promid": settings[ENV_METRIC_PROM_ID],
+        },
+        attributes=attributes,
+    )
 
 
 def _host_otlp_conflict(config: object) -> str | None:
@@ -157,10 +233,8 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
 
     # APM trace export switch (official access variable): explicit
     # false/0/off disables; unset defaults to enabled — existing
-    # deployments are unaffected. aom_enable is consumed by AOM-side
-    # components; this probe only implements the APM trace channel and
-    # never reads it.
-    if pick(ENV_APM_ENABLE).lower() in ("false", "0", "no", "off"):
+    # deployments are unaffected.
+    if pick(ENV_APM_ENABLE).lower() in _DISABLED:
         print(f"{_TAG} skip: {ENV_APM_ENABLE} is disabled", file=sys.stderr)
         return False
 
@@ -173,6 +247,18 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
             file=sys.stderr,
         )
         return False
+
+    # Metric channel: only a hint here (no heavy import at .pth time); the
+    # config itself is built when the host initializes observability.
+    if (pick(ENV_METRIC_ENDPOINT) or pick(ENV_METRIC_TOKEN)) and not _metrics_configurable(
+        settings
+    ):
+        print(
+            f"{_TAG} skip metrics: need {ENV_METRIC_ENDPOINT} / {ENV_METRIC_TOKEN} / "
+            f"{ENV_PROJECT_ID} / {ENV_METRIC_PROM_ID} / {ENV_DEPLOY_ENV} / {ENV_NAMESPACE} / "
+            f"{ENV_APP_NAME} (or {ENV_AOM_ENABLE} is off)",
+            file=sys.stderr,
+        )
 
     # Platform common attributes (official field mapping table 10):
     # resource.id/type required; domain.id for tenant isolation and
@@ -220,6 +306,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
                         service_name=f"AgentArts.{agent_id}.default",
                         attributes=common_attributes,
                     ),
+                    metrics=_metrics_config(settings, agent_id),
                 )
             )
         return exporter

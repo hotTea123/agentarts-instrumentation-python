@@ -30,6 +30,22 @@ ENV_AGENT_NAME = "agentarts_agent_name"
 ENV_USER_ID = "agentarts_user_id"
 ENV_FILE = "agentarts_env_file"
 
+#: Metric (AOM) channel variables — the access-guide names, as used by the
+#: DSH probe's config.
+ENV_METRIC_ENDPOINT = "agentarts_agentops_aom_exporter_endpoint"
+ENV_METRIC_TOKEN = "agentarts_agentops_aom_access_code"
+ENV_METRIC_PROM_ID = "agentarts_agentops_aom_prometheus_id"
+ENV_AOM_ENABLE = "agentarts_agentops_otel_agent_aom_enable"
+
+#: Public metric labels (probe-owned names): ``env`` / ``namespace`` /
+#: ``app_name`` are required by the platform, the rest are optional.
+ENV_DEPLOY_ENV = "agentarts_deploy_env"
+ENV_NAMESPACE = "agentarts_namespace"
+ENV_APP_NAME = "agentarts_app_name"
+ENV_REGION = "agentarts_region"
+ENV_AGENT_VERSION = "agentarts_agent_version"
+ENV_TENANT_ID = "agentarts_tenant_id"
+
 #: Default AgentArts access gateway (cn-southwest-2); AgentArts only
 #: exposes a gRPC channel there (measured 2026-11).
 DEFAULT_ENDPOINT = "https://apm-access.cn-southwest-2.myhuaweicloud.com"
@@ -45,6 +61,16 @@ _SETTINGS_KEYS = (
     ENV_APM_ENABLE,
     ENV_AGENT_NAME,
     ENV_USER_ID,
+    ENV_METRIC_ENDPOINT,
+    ENV_METRIC_TOKEN,
+    ENV_METRIC_PROM_ID,
+    ENV_AOM_ENABLE,
+    ENV_DEPLOY_ENV,
+    ENV_NAMESPACE,
+    ENV_APP_NAME,
+    ENV_REGION,
+    ENV_AGENT_VERSION,
+    ENV_TENANT_ID,
 )
 
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 __path__ = __import__("pkgutil").extend_path(__path__, __name__)
 
 from ._version import __version__
-from .config import ExporterConfig, Projection
+from .config import ExporterConfig, MetricsConfig, Projection
 from .credentials import AccessSettings, load_access_settings
 from .exporter.buffer import BufferedOtlpExporter
 from .exporter.transform import TransformingSpanExporter
@@ -27,6 +27,7 @@ __all__ = [
     "BufferedOtlpExporter",
     "DerivationOutcome",
     "ExporterConfig",
+    "MetricsConfig",
     "Projection",
     "TransformingSpanExporter",
     "build_exporter",

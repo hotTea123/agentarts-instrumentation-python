@@ -37,7 +37,7 @@ jiuwenswarm（宿主应用）经 pip 依赖 `openjiuwen`（即 agent-core 仓库
 
 **非目标**
 
-- 不做 metrics / logs 管道；
+- 不做 logs 管道（metrics 通道见 §4.7）；
 - 不做通用 OTLP receiver / collector；
 - 不做属性投影之外的语义改写（如 GenAI semconv 演进）；
 - 不修改 agent-core / jiuwenswarm 仓库代码（config.yaml 一等开关留作可选后续）。
@@ -144,15 +144,17 @@ agentarts-instrumentation-python/
 ├── pyproject.toml                # workspace root: members = [core, openjiuwen]
 ├── core/                         # framework-agnostic kernel (workspace-internal, not published separately)
 │   └── src/agentarts_instrumentation/
-│       ├── config.py             # ExporterConfig: endpoint/protocol/headers/projection/batching params
+│       ├── config.py             # ExporterConfig + MetricsConfig: endpoint/protocol/headers/projection/batching params
 │       ├── projection.py         # Projection model + derivation registry + project_span pipeline
+│       ├── metrics.py            # metric channel: WindowGaugeMetrics + MetricPipeline + metric derivation registry
 │       ├── transform.py          # clone_readable_span + TransformingSpanExporter (copy-on-export)
-│       ├── exporter/             # otlp.py (official exporter build) + buffer.py (BufferedOtlpExporter)
+│       ├── exporter/             # otlp.py / otlp_metrics.py (official exporter build) + buffer.py (BufferedOtlpExporter)
 │       ├── factory.py            # build_exporter(config) -> SpanExporter
 │       └── internal/             # credentials.py + inject.py (.pth installer + DeferredPatchFinder)
 └── openjiuwen/                   # pip: agentarts-instrumentation-openjiuwen
     ├── src/agentarts_instrumentation/openjiuwen/
     │   ├── preset.py             # agentarts derivation: openjiuwen contract -> gen_ai.* platform semantics
+    │   ├── metrics.py            # agentarts metric derivations: projected span -> platform metrics
     │   └── inject.py             # init_observability wrapper + inject/uninject command entries
     ├── docs/                     # this document, guides, 接入指南
     ├── examples/
@@ -271,16 +273,52 @@ SimpleSpanProcessor
 
 ```python
 def build_exporter(config: ExporterConfig) -> SpanExporter:
-    inner = _build_official_otlp_exporter(config)
-    buffered = BufferedOtlpExporter(inner, config)
     projection = config.projection
-    if projection is not None and _projection_active(projection):
-        return TransformingSpanExporter(
-            buffered,
-            transform=lambda span: project_span(span, projection),
-        )
-    return buffered
+    active = projection is not None and _projection_active(projection)
+    if active:
+        get_derivation(projection.preset)   # 提前校验 preset
+    # 指标通道先建：preset 未注册指标派生时在任何 exporter 线程启动前失败
+    pipeline = _build_metrics(config, projection or Projection()) if config.metrics is not None else None
+    inner = build_otlp_exporter(config)
+    buffered = BufferedOtlpExporter(inner, config)
+    if not active and pipeline is None:
+        return buffered
+    effective = projection or Projection()
+    return TransformingSpanExporter(
+        buffered,
+        transform=lambda span: project_span(span, effective),
+        on_span=pipeline.observe if pipeline is not None else None,       # §4.7 指标通道
+        on_shutdown=pipeline.shutdown if pipeline is not None else None,
+    )
 ```
+
+### 4.7 指标通道（metrics；AOM）
+
+指标**寄生在 trace 导出链路上**：不新增埋点、不新增宿主 patch。`TransformingSpanExporter`
+在投影成功的出口调用 `on_span(投影克隆)`（被 preset 过滤的 span、transform 异常回退的 span
+都不计），`MetricPipeline.observe()` 读克隆上已齐备的平台语义属性派生指标；`on_shutdown`
+在 trace exporter 关闭后收尾。
+
+- **全部指标是窗口 Gauge**（`WindowGaugeMetrics`）：进程内按 `(指标名, label 组合)` 累加，注册为
+  `ObservableGauge`，**unit 为空**——AOM 按 unit 给指标名加后缀（`1` → `_ratio`、`s` → `_seconds`），
+  空 unit 才原样保留平台查询用的名字；**OTel 采集周期就是窗口边界**——回调在同一把锁内
+  "快照 + 清零"，本周期无事件则不产出（实测 SDK 不会重发上一周期的值）。窗口 / 上报周期 =
+  `MetricsConfig.export_interval_ms`，默认 60 秒。
+- **私有 MeterProvider**（不调用 `metrics.set_meter_provider()`）+ `PeriodicExportingMetricReader`
+  + 官方 OTLP metric exporter → AOM。采集器的 `shutdown()` 会做最后一次采集 + 导出（实测），
+  所以最后一个窗口不丢。官方 exporter 外包一层去掉 exemplar 的薄包装：otel 1.28 的官方 encoder
+  对没有 span 上下文的 exemplar 会抛异常，而窗口 Gauge 的回调线程永远没有 span。
+- **独立通道**：`MetricsConfig`（endpoint / protocol / headers / attributes /
+  `export_interval_ms` / `export_timeout_ms`）经 `ExporterConfig.metrics` 传入；trace 走
+  APM、指标走 AOM，端点、token、header 都不同。`metrics=None` 时 trace 链路行为完全不变。
+  必填公共 label（`env` / `namespace` / `app_name` / `agent_name`）缺任一 → 构造期 `ValueError`。
+- **接入事实（实测 2026-12-15，cn-southwest-2）**：指标接入主机
+  `aom-access.<region>.myhuaweicloud.com`（gRPC over TLS；HTTP `/v1/metrics` 也通）；header
+  `authorization: Bearer <aom_access_code>`、`projectid`、`promid`，gRPC 下键必须小写。接入变量名
+  与 DSH 探针一致：`agentarts_agentops_aom_exporter_endpoint` / `..._aom_access_code` /
+  `..._aom_prometheus_id` / `agentarts_project_id` / `agentarts_agentops_otel_agent_aom_enable`。
+- **指标清单（7 项）、label 与计数口径**：见
+  [agentarts-semantics.md](agentarts-semantics.md) §4.3.10。
 
 ## 5. 关键设计决策与理由
 

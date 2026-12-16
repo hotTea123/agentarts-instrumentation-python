@@ -69,6 +69,25 @@ agentarts_env_file=/path/to/agentarts.env   # 文件里写上面这些 KEY=VALUE
 
 显式关闭开关：`agentarts_agentops_otel_agent_apm_enable=false` → 探针静默停用（凭证齐全也不注入）。
 
+**指标通道（可选）**——凭证四项 + 必填 label 三项配齐才启用，缺一或未配则只上报 trace（stderr 提示缺项）：
+
+```ini
+agentarts_agentops_aom_exporter_endpoint=https://aom-access.cn-southwest-2.myhuaweicloud.com
+agentarts_agentops_aom_access_code=<aom_access_code>
+agentarts_agentops_aom_prometheus_id=<aom_prom_id>
+agentarts_project_id=<project_id>
+# 必填 label
+agentarts_deploy_env=prod
+agentarts_namespace=<namespace>
+agentarts_app_name=<app_name>
+# 可选 label：agentarts_region / agentarts_agent_version / agentarts_tenant_id
+# 显式关闭指标：agentarts_agentops_otel_agent_aom_enable=false
+```
+
+指标寄生在 trace 导出链路上（投影成功的 span 派生指标），不需要额外埋点；7 个指标全部是窗口 Gauge，
+每个采集周期（`export_interval_ms`，默认 60 秒）一个值。机制见 design.md §4.7，指标与 label 见
+agentarts-semantics.md §4.3.10。
+
 ## 4. 验证生效
 
 **看宿主日志（stderr）**，重启后应出现三组行：
