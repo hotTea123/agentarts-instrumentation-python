@@ -14,9 +14,9 @@ Deploy (inject right after pip install)::
     agentarts-instrumentation-inject            # 2. write .pth (idempotent)
 
 From then on, **every** interpreter process of this venv executes
-main() at startup: with credentials present, a deferred injection hook
-is registered (armed); otherwise it skips — no process startup is ever
-blocked. Credentials match the examples version (official access
+main() at startup. APM credentials or explicit local AgentSight enablement
+arm deferred injection. Otherwise, the hook stays inactive.
+Credentials match the examples version (official access
 variables ``agentarts_agentops_apm_token`` / ``agent_resource_id`` etc.
 in the process environment, an env file referenced by
 ``agentarts_env_file``, or — by default — the host's own
@@ -53,6 +53,8 @@ from agentarts_instrumentation.internal.credentials import (
     DEFAULT_ENDPOINT,
     ENV_AGENT_NAME,
     ENV_AGENT_VERSION,
+    ENV_AGENTSIGHT_ENABLED,
+    ENV_AGENTSIGHT_MARKER,
     ENV_AOM_ENABLE,
     ENV_APM_ENABLE,
     ENV_APP_NAME,
@@ -234,14 +236,18 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
     # APM trace export switch (official access variable): explicit
     # false/0/off disables; unset defaults to enabled — existing
     # deployments are unaffected.
-    if pick(ENV_APM_ENABLE).lower() in _DISABLED:
+    marker_path = pick(ENV_AGENTSIGHT_MARKER)
+    enhance = pick(ENV_AGENTSIGHT_ENABLED).lower() in {"true", "1", "yes", "on"}
+    export_enabled = pick(ENV_APM_ENABLE).lower() not in _DISABLED
+    if not export_enabled and not enhance:
         print(f"{_TAG} skip: {ENV_APM_ENABLE} is disabled", file=sys.stderr)
         return False
 
     token = pick(ENV_TOKEN)
     agent_id = pick(ENV_RESOURCE_ID)
     endpoint = pick(ENV_ENDPOINT) or _DEFAULT_ENDPOINT
-    if not token or not agent_id:
+    export_enabled = bool(export_enabled and token and agent_id)
+    if not export_enabled and not enhance:
         print(
             f"{_TAG} skip: missing {ENV_TOKEN} / {ENV_RESOURCE_ID}",
             file=sys.stderr,
@@ -278,7 +284,11 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
         common_attributes["domain.id"] = domain_id
     if project_id:
         common_attributes["gen_ai.project.id"] = project_id
+    channel = "span exporter + AgentSight" if enhance else "span exporter"
+    if not export_enabled:
+        channel = "AgentSight"
     exporter = None
+    processor = None
     attached_providers: set[int] = set()
     remap: list[tuple[object, object]] = []
     patched_modules: set[str] = set()
@@ -329,8 +339,33 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
         standdown_logged: list[bool] = []
 
         def _init_with_agentarts(config, **kwargs):
+            nonlocal processor
+            created = None
+            if enhance and getattr(config, "enabled", True):
+                try:
+                    from .agentsight import AgentSightSpanProcessor
+
+                    existing = tuple(kwargs.get("additional_span_processors", ()))
+                    if not any(isinstance(p, AgentSightSpanProcessor) for p in existing):
+                        if processor is None or processor.closed:
+                            processor = created = AgentSightSpanProcessor(marker_path)
+                        if processor.available:
+                            kwargs["additional_span_processors"] = (*existing, processor)
+                except Exception as exc:
+                    print(f"{_TAG} AgentSight unavailable: {exc}", file=sys.stderr)
+            try:
+                return _init_export(config, **kwargs)
+            except BaseException:
+                if created is not None:
+                    created.shutdown()
+                raise
+
+        def _init_export(config, **kwargs):
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+            if not export_enabled:
+                return orig_init(config, **kwargs)
 
             # Host native OTLP already targets the AgentArts gateway:
             # stand down to avoid shipping the same span twice (see
@@ -405,7 +440,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
             patched_modules.add(name)
             swept = _sweep()
             print(
-                f"{_TAG} AgentArts span exporter injection applied to {name} "
+                f"{_TAG} AgentArts {channel} injection applied to {name} "
                 f"(swept {swept} stale bindings)",
                 file=sys.stderr,
             )
@@ -429,8 +464,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
         sys.meta_path.insert(0, finder)
         finder_ref.append(finder)
     print(
-        f"{_TAG} AgentArts span exporter injection armed "
-        f"(deferred until openjiuwen import)",
+        f"{_TAG} AgentArts {channel} injection armed (deferred until openjiuwen import)",
         file=sys.stderr,
     )
     return True

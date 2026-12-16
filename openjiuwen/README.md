@@ -5,7 +5,7 @@ OpenJiuwen 语义包：向华为云 AgentArts（agent-ops）上报 openjiuwen / 
 - 注册 `agentarts` 投影派生：openjiuwen 数据契约（`openjiuwen.*` 属性、span 命名形态）→ AgentArts `gen_ai.*` 平台语义（span.kind 派生、token/输入跨 span 聚合、AGENT 根状态升级、技能识别、显示名压缩等，详见
   [docs/agentarts-semantics.md](https://github.com/huaweicloud/agentarts-instrumentation-python/blob/openjiuwen/openjiuwen/docs/agentarts-semantics.md)）
 - 提供 openjiuwen 宿主注入：包装 `init_observability(..., span_exporter_override=...)`，宿主原生导出已指向 AgentArts 网关时自动让位（防重复上报）
-- 对 openjiuwen **零 import 依赖**：只读取其属性数据契约，可与任意宿主版本共存
+- 默认投影只读取 openjiuwen 的属性数据契约。可选的 AgentSight 增强在宿主初始化观测时导入 Jiuwen 工具接口。
 - 投影只作用于**导出副本**：不改宿主 span，本地轨迹库等消费者不受影响
 
 ## 安装
@@ -57,6 +57,42 @@ agentarts-instrumentation-inject
 > 两种形态的完整步骤、凭证配置与无数据排障，见
 > [SDK 形态使用指南](https://github.com/huaweicloud/agentarts-instrumentation-python/blob/openjiuwen/openjiuwen/docs/guide-sdk.md) 与
 > [探针式安装器使用指南](https://github.com/huaweicloud/agentarts-instrumentation-python/blob/openjiuwen/openjiuwen/docs/guide-probe.md)。
+
+## 可选的 AgentSight 工具增强
+
+本分支的 `AgentSightSpanProcessor` 复用 Jiuwen 已采样的正式工具 span。它把 trace ID、
+span ID 和当前执行上下文传给本机 marker。文件和进程证据由独立的 AgentSight 采集库获取，
+由采集宿主上报。增强默认关闭，保留 Jiuwen 原有 exporter，无需修改 agent-core 源码。
+
+使用本分支构建的 SDK 和配套的 **marker ABI 2**。不要将新版 marker 单独替换到旧的
+bind/unbind 插桩中。使用上面的一键注入方式时，启动业务进程前设置环境变量或写入
+`agentarts_env_file` 指定的文件。
+
+```sh
+export agentsight_tool_enhancement_enabled=true
+export agentsight_marker_library=/opt/agentsight/lib/libagentsight_tool_marker.so
+```
+
+宿主必须启用 Jiuwen 观测，并在创建工具实例前调用 `init_observability`。独立启用增强
+无需 AgentArts 云端凭证。关闭 APM 导出不会关闭本地增强。路径须为绝对路径，加载失败、
+ABI 不符或初始化失败时不建立增强关联，原业务仍按宿主配置运行。
+也可以跳过自动注入，在宿主已有的初始化调用中追加处理器。
+
+```python
+from agentarts_instrumentation.openjiuwen.agentsight import AgentSightSpanProcessor
+from openjiuwen.extensions.observability.setup import init_observability
+
+processor = AgentSightSpanProcessor("/opt/agentsight/lib/libagentsight_tool_marker.so")
+init_observability(config, additional_span_processors=(processor,))
+```
+
+每个进程注册一次，随 Jiuwen 观测关闭。启用时 SDK 在进程内包装 Jiuwen 的工具创建、
+`asyncio.Handle._run` 和 `BaseEventLoop.run_in_executor`，在任务恢复、让出及
+`asyncio.to_thread` 的执行边界切换关联。已结束的工具不会被复制的上下文重新激活。
+适用范围为标准 asyncio 默认调度，未覆盖 uvloop、eager 任务、任意同步 `Context.run`
+或不复制上下文的线程池调用。SDK 初始化前创建的工具不参与增强。Python 层的私有调度
+接口随版本可能变化，升级解释器时仍需验证。采集端不再依赖 CPython 私有 ELF 符号或
+Build ID。应当先确认采集端 `target_state=3`、`adaptation_method=3`，再发起工具调用。
 
 ## 访问凭证
 

@@ -29,6 +29,8 @@ ENV_APM_ENABLE = "agentarts_agentops_otel_agent_apm_enable"
 ENV_AGENT_NAME = "agentarts_agent_name"
 ENV_USER_ID = "agentarts_user_id"
 ENV_FILE = "agentarts_env_file"
+ENV_AGENTSIGHT_ENABLED = "agentsight_tool_enhancement_enabled"
+ENV_AGENTSIGHT_MARKER = "agentsight_marker_library"
 
 #: Metric (AOM) channel variables — the access-guide names, as used by the
 #: DSH probe's config.
@@ -52,6 +54,8 @@ DEFAULT_ENDPOINT = "https://apm-access.cn-southwest-2.myhuaweicloud.com"
 
 #: Variable names considered when resolving settings.
 _SETTINGS_KEYS = (
+    ENV_AGENTSIGHT_ENABLED,
+    ENV_AGENTSIGHT_MARKER,
     ENV_TOKEN,
     ENV_ENDPOINT,
     ENV_RESOURCE_ID,
