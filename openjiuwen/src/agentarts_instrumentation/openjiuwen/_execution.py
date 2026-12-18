@@ -183,20 +183,51 @@ def _stream(original, card):
     return stream
 
 
+def _wrap_tool(tool):
+    # Mark each wrapper, not the tool: a failed stream hook must not cause
+    # invoke to be wrapped twice when the processor is installed again.
+    for name, supported_method, wrap in (
+        ("invoke", inspect.iscoroutinefunction, _invoke),
+        ("stream", inspect.isasyncgenfunction, _stream),
+    ):
+        try:
+            method = getattr(tool, name)
+            if not supported_method(method) or getattr(method, "_agentsight_wrapped", False):
+                continue
+            wrapped = wrap(method, tool.card)
+            wrapped._agentsight_wrapped = True
+            setattr(tool, name, wrapped)
+        except Exception as exc:
+            _LOG.warning("AgentSight could not wrap tool.%s: %s", name, exc)
+
+
 def _tool_factory(original):
     @functools.wraps(original)
     def create(cls, *args, **kwargs):
         tool = original(cls, *args, **kwargs)
-        try:
-            if inspect.iscoroutinefunction(tool.invoke):
-                tool.invoke = _invoke(tool.invoke, tool.card)
-            if inspect.isasyncgenfunction(tool.stream):
-                tool.stream = _stream(tool.stream, tool.card)
-        except Exception as exc:
-            _LOG.warning("AgentSight could not wrap tool: %s", exc)
+        _wrap_tool(tool)
         return tool
 
     return create
+
+
+def _wrap_existing_tools(Tool):
+    """Wrap Tool instances created before this processor was installed.
+
+    Jiuwen hosts may create their tool registry before observability (and so
+    before this probe) is initialized.
+    """
+    import gc
+
+    # Check the actual class first. isinstance(obj, Tool) would consult
+    # arbitrary proxy objects' __class__ and trigger lazy initialization.
+    tool_meta = type(Tool)
+    for obj in gc.get_objects():
+        cls = type(obj)
+        if not issubclass(type(cls), tool_meta):
+            continue
+        if issubclass(cls, Tool):
+            _wrap_tool(obj)
 
 
 def install(processor):
@@ -219,6 +250,7 @@ def install(processor):
                 wrapped = wrap(original)
                 setattr(owner, name, wrapped)
                 _originals.append((owner, name, original, wrapped))
+            _wrap_existing_tools(Tool)
         except Exception:
             _restore()
             raise

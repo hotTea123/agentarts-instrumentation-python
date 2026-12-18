@@ -4,6 +4,7 @@
 import asyncio
 import contextvars
 import ctypes
+import gc
 import os
 import threading
 from unittest.mock import Mock
@@ -291,36 +292,149 @@ def test_callback_context_and_hostile_callable(runtime):
     asyncio.run(tool(body).invoke({}))
 
 
-def test_registration_restored_and_preexisting_tool_fails_open(monkeypatch):
+def test_preexisting_tools_bind_once_and_release_on_every_exit(monkeypatch):
+    marker = Recorder()
+
+    class LazyProxy:
+        reads = 0
+
+        @property
+        def __class__(self):
+            self.reads += 1
+            return LocalFunction
+
+    proxy = LazyProxy()
+
+    async def success():
+        await asyncio.sleep(0)
+        assert marker.current()
+        return "ok"
+
+    async def chunks():
+        assert marker.current()
+        yield 1
+        await asyncio.sleep(0)
+        assert marker.current()
+        yield 2
+
+    async def failed():
+        assert marker.current()
+        raise ValueError("tool failed")
+
     async def cancelled():
+        assert marker.current()
         raise asyncio.CancelledError
 
-    existing = tool(cancelled)
+    normal, streaming, error, cancel = map(tool, (success, chunks, failed, cancelled))
     run = asyncio.Handle._run
     factory = type(LocalFunction).__call__
-    marker = Recorder()
     monkeypatch.setattr(agentsight, "_Marker", lambda _: marker)
+    first = agentsight.AgentSightSpanProcessor("/tmp/test.so")
+    first.shutdown()
+    invoke, stream = normal.invoke, streaming.stream
+    exporter = InMemorySpanExporter()
     processor = agentsight.AgentSightSpanProcessor("/tmp/test.so")
     try:
+        assert proxy.reads == 0
+        assert normal.invoke is invoke and streaming.stream is stream
         init_observability(
             ObservabilityConfig(service_name="test"),
-            span_exporter_override=InMemorySpanExporter(),
+            span_exporter_override=exporter,
             additional_span_processors=(processor,),
         )
         set_root_span(get_tracer("test").start_span("agent"))
 
         async def main():
+            assert await normal.invoke({}) == "ok"
+            values = []
+            async for value in streaming.stream({}):
+                assert marker.current() is None
+                values.append(value)
+            assert values == [1, 2]
+            with pytest.raises(ValueError, match="tool failed"):
+                await error.invoke({})
             with pytest.raises(asyncio.CancelledError):
-                await existing.invoke({})
+                await cancel.invoke({})
             assert marker.current() is None and not processor._live
 
         asyncio.run(main())
+        spans = exporter.get_finished_spans()
+        assert len(spans) == len(marker.bound) == len(marker.released) == 4
+        assert [(task, sid) for task, _, sid, _ in marker.bound] == marker.released
+        assert {(s.context.trace_id, s.context.span_id) for s in spans} == {
+            (int.from_bytes(t, "big"), int.from_bytes(s, "big")) for _, t, s, _ in marker.bound
+        }
     finally:
         reset_state()
         shutdown_observability()
         processor.shutdown()
     assert asyncio.Handle._run is run
     assert type(LocalFunction).__call__ is factory
+
+
+def test_scan_failure_restores_hooks_and_allows_retry(monkeypatch):
+    run = asyncio.Handle._run
+    executor = asyncio.BaseEventLoop.run_in_executor
+    factory = type(LocalFunction).__call__
+    monkeypatch.setattr(agentsight, "_Marker", lambda _: Recorder())
+    with monkeypatch.context() as patch:
+        patch.setattr(gc, "get_objects", Mock(side_effect=RuntimeError("scan denied")))
+        assert not agentsight.AgentSightSpanProcessor("/tmp/test.so").available
+    assert asyncio.Handle._run is run
+    assert asyncio.BaseEventLoop.run_in_executor is executor
+    assert type(LocalFunction).__call__ is factory
+    retry = agentsight.AgentSightSpanProcessor("/tmp/test.so")
+    try:
+        assert retry.available
+    finally:
+        retry.shutdown()
+    assert type(LocalFunction).__call__ is factory
+
+
+def test_tool_attribute_error_does_not_break_creation(runtime):
+    class CustomTool(LocalFunction):
+        def __getattr__(self, name):
+            if name == "_agentsight_wrapped":
+                raise RuntimeError("private attribute unavailable")
+            raise AttributeError(name)
+
+    async def body():
+        return "ok"
+
+    instance = CustomTool(ToolCard(name="custom", id="custom", description="test"), body)
+    assert asyncio.run(instance.invoke({})) == "ok"
+
+
+def test_partial_wrap_retries_only_the_failed_method(monkeypatch):
+    class CustomTool(LocalFunction):
+        reject_stream = False
+
+        def __setattr__(self, name, value):
+            if name == "stream" and self.reject_stream:
+                raise RuntimeError("stream unavailable")
+            super().__setattr__(name, value)
+
+    async def chunks():
+        yield "ok"
+
+    existing = CustomTool(ToolCard(name="custom", id="custom", description="test"), chunks)
+    old_invoke, old_stream = existing.invoke, existing.stream
+    existing.reject_stream = True
+    monkeypatch.setattr(agentsight, "_Marker", lambda _: Recorder())
+    first = agentsight.AgentSightSpanProcessor("/tmp/test.so")
+    try:
+        assert first.available and existing.stream is old_stream
+        invoke = existing.invoke
+        assert invoke is not old_invoke
+    finally:
+        first.shutdown()
+    existing.reject_stream = False
+    retry = agentsight.AgentSightSpanProcessor("/tmp/test.so")
+    try:
+        assert retry.available and existing.stream is not old_stream
+        assert existing.invoke is invoke
+    finally:
+        retry.shutdown()
 
 
 def test_alternating_streams_with_same_tool_name(runtime):

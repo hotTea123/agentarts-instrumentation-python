@@ -73,7 +73,10 @@ export agentsight_tool_enhancement_enabled=true
 export agentsight_marker_library=/opt/agentsight/lib/libagentsight_tool_marker.so
 ```
 
-宿主必须启用 Jiuwen 观测，并在创建工具实例前调用 `init_observability`。独立启用增强
+宿主必须启用 Jiuwen 观测，并在调用工具前完成 `init_observability`。工具实例可以提前创建。
+探针安装时扫描一次 Python GC 跟踪的对象，为已有的 Jiuwen `Tool` 实例补充包装；
+此后创建的工具由工厂直接包装。扫描不在每次调用时执行，初始化耗时随进程对象数量变化。
+已开始的调用、初始化前缓存的旧方法引用不会被追溯增强。独立启用增强
 无需 AgentArts 云端凭证。关闭 APM 导出不会关闭本地增强。路径须为绝对路径，加载失败、
 ABI 不符或初始化失败时不建立增强关联，原业务仍按宿主配置运行。
 也可以跳过自动注入，在宿主已有的初始化调用中追加处理器。
@@ -108,7 +111,7 @@ ID 和类型上限分别为 255 和 63 字节，含 NUL、编码非法或超长�
 `asyncio.Handle._run` 和 `BaseEventLoop.run_in_executor`，在任务恢复、让出及
 `asyncio.to_thread` 的执行边界切换关联。已结束的工具不会被复制的上下文重新激活。
 适用范围为标准 asyncio 默认调度，未覆盖 uvloop、eager 任务、任意同步 `Context.run`
-或不复制上下文的线程池调用。SDK 初始化前创建的工具不参与增强。Python 层的私有调度
+或不复制上下文的线程池调用。Python 层的私有调度
 接口随版本可能变化，升级解释器时仍需验证。采集端不再依赖 CPython 私有 ELF 符号或
 Build ID。应当先确认采集端 `target_state=3`、`adaptation_method=3`，再发起工具调用。
 
