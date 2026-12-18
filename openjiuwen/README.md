@@ -86,6 +86,24 @@ processor = AgentSightSpanProcessor("/opt/agentsight/lib/libagentsight_tool_mark
 init_observability(config, additional_span_processors=(processor,))
 ```
 
+### Worker 资源信息
+
+自动注入使用与 AgentArts 主链路相同的 `agent_resource_id` 和 `resource_type`。环境变量优先，
+其次读取 `agentarts_env_file` 指向的文件，未指定文件时读取 `~/.jiuwenswarm/config/.env`。
+手动注册默认也读取这套配置。手动传入 `resource_id=` 或 `resource_type=` 时使用显式参数组合，
+未提供 ID 则留空，未提供类型则使用 `agent`。示例配置如下。
+
+```sh
+export agent_resource_id=worker-example
+export resource_type=agent
+```
+
+每个 Worker 在初始化时固定一组值，变更后需重启 Worker。处理器在每次已采样工具绑定前调用
+marker ABI 2 的可选入口 `agentsight_tool_resource`，仅传这两个 UTF-8 字符串，不传凭证。
+ID 和类型上限分别为 255 和 63 字节，含 NUL、编码非法或超长的字段单独省略，不截断。
+旧版 ABI 2 marker 缺少该入口时，工具仍可关联，采集端两个字段均为空。
+配套的采集库 ABI 5 在事件公共字段交付资源信息，ICAgent 需使用新头文件重新编译。
+
 每个进程注册一次，随 Jiuwen 观测关闭。启用时 SDK 在进程内包装 Jiuwen 的工具创建、
 `asyncio.Handle._run` 和 `BaseEventLoop.run_in_executor`，在任务恢复、让出及
 `asyncio.to_thread` 的执行边界切换关联。已结束的工具不会被复制的上下文重新激活。

@@ -23,6 +23,31 @@ _U64 = ctypes.c_uint64
 _BYTES = ctypes.POINTER(ctypes.c_ubyte)
 
 
+def _resource_bytes(value: str | None, limit: int) -> bytes | None:
+    # Never report a truncated identity, including a partial UTF-8 character.
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    try:
+        data = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return data if len(data) <= limit else None
+
+
+def _worker_resource(resource_id, resource_type):
+    if resource_id is None and resource_type is None:
+        # Manual registration uses the same precedence as automatic injection.
+        try:
+            from agentarts_instrumentation.credentials import load_access_settings
+
+            settings = load_access_settings(str(Path.home() / ".jiuwenswarm" / "config" / ".env"))
+            resource_id, resource_type = settings.resource_id, settings.resource_type
+        except Exception:
+            _LOG.warning("AgentSight worker resource settings unavailable")
+            return None, None
+    return _resource_bytes(resource_id, 255), _resource_bytes(resource_type or "agent", 63)
+
+
 class _Marker:
     def __init__(self, path: str):
         if not Path(path).is_absolute():
@@ -39,6 +64,10 @@ class _Marker:
         self.unbind.argtypes = [_U64, _BYTES]
         self.switch = library.agentsight_tool_context_switch
         self.switch.argtypes = [_U64, _U64, _BYTES, _U64]
+        self.resource = getattr(library, "agentsight_tool_resource", None)
+        if self.resource is not None:
+            self.resource.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            self.resource.restype = ctypes.c_int
         for function in (self.bind, self.unbind, self.switch):
             function.restype = ctypes.c_int
 
@@ -83,7 +112,9 @@ class _Binding:
 class AgentSightSpanProcessor(SpanProcessor):
     """Register once via init_observability(additional_span_processors=...)."""
 
-    def __init__(self, marker_library: str):
+    def __init__(
+        self, marker_library: str, *, resource_id: str | None = None, resource_type: str | None = None
+    ):
         self._marker = None
         self._pid = os.getpid()
         self._lock = threading.RLock()
@@ -92,6 +123,9 @@ class AgentSightSpanProcessor(SpanProcessor):
         self._closed = False
         try:
             marker = _Marker(marker_library)
+            self._declare_resource = getattr(marker, "resource", None)
+            if self._declare_resource is not None:
+                self._resource = _worker_resource(resource_id, resource_type)
             _execution.install(self)
             self._marker = marker
         except Exception as exc:
@@ -170,6 +204,12 @@ class AgentSightSpanProcessor(SpanProcessor):
             trace = (ctypes.c_ubyte * 16).from_buffer_copy(ctx.trace_id.to_bytes(16, "big"))
             sid = (ctypes.c_ubyte * 8).from_buffer_copy(ctx.span_id.to_bytes(8, "big"))
             binding = _Binding(key, task, sid, span, borrowed)
+            # Repeat before each bind so a late or restarted collector sees it.
+            if self._declare_resource is not None:
+                try:
+                    self._declare_resource(*self._resource)
+                except Exception:
+                    _LOG.warning("AgentSight resource declaration failed")
             try:
                 rc = self._marker.bind(id(task), trace, sid, int(ctx.trace_flags))
                 if rc:

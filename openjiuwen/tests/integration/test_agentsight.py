@@ -30,6 +30,11 @@ class Recorder:
         self.local = threading.local()
         self.bound = []
         self.released = []
+        self.declarations = []
+
+    def resource(self, resource_id, resource_type):
+        self.declarations.append((len(self.bound), resource_id, resource_type))
+        return 0
 
     def bind(self, task, trace, span, flags):
         self.bound.append((task, bytes(trace), bytes(span), flags))
@@ -71,6 +76,51 @@ def runtime(monkeypatch):
 
 def tool(fn):
     return LocalFunction(ToolCard(name="same", id="same", description="test"), fn)
+
+
+@pytest.fixture
+def worker_config(monkeypatch, tmp_path):
+    config = tmp_path / ".env"
+    config.write_text('agent_resource_id=file-id\nresource_type="workflow"\n', encoding="utf-8")
+    monkeypatch.setenv("agentarts_env_file", str(config))
+    monkeypatch.setenv("agent_resource_id", "worker-甲")
+    monkeypatch.delenv("resource_type", raising=False)
+    monkeypatch.delenv("RESOURCE_TYPE", raising=False)
+
+
+def test_worker_resource_repeated_before_bind(worker_config, runtime, monkeypatch):
+    marker, processor, _ = runtime
+    monkeypatch.setenv("agent_resource_id", "changed-after-start")
+
+    async def invoke():
+        assert marker.current()
+
+    async def run():
+        await tool(invoke).invoke({})
+        await tool(invoke).invoke({})
+        processor._declare_resource = Mock(side_effect=RuntimeError("unavailable"))
+        await tool(invoke).invoke({})
+
+    asyncio.run(run())
+    assert marker.declarations == [(i, "worker-甲".encode(), b"workflow") for i in range(2)]
+    assert len(marker.bound) == len(marker.released) == 3
+
+
+def test_worker_resource_boundaries():
+    resource = agentsight._worker_resource
+    assert resource("", "") == (None, b"agent")
+    assert resource("甲" * 85, "a" * 63) == (("甲" * 85).encode(), b"a" * 63)
+    assert resource("甲" * 86, "workflow") == (None, b"workflow")
+    assert resource("id", "b" * 64) == (b"id", None)
+    assert resource("one\x00two", "\ud800") == (None, None)
+
+
+def test_marker_without_optional_resource(monkeypatch):
+    library = Mock()
+    library.agentsight_tool_marker_abi_version.return_value = 2
+    del library.agentsight_tool_resource
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: library)
+    assert agentsight._Marker("/test.so").resource is None
 
 
 def test_exact_binding_and_parallel_slices(runtime):
@@ -206,6 +256,9 @@ def test_native_abi():
     marker = agentsight._Marker(path)
     trace = (ctypes.c_ubyte * 16)(1)
     span = (ctypes.c_ubyte * 8)(2)
+    if marker.resource is not None:
+        assert marker.resource(b"worker", b"agent") == 0
+        assert marker.resource(None, None) == 0
     assert marker.bind(1, trace, span, 1) == 0
     assert marker.switch(1, 1, span, 1) == 0
     assert marker.switch(0, 0, None, 0) == 0
@@ -313,7 +366,7 @@ def test_auto_injection_without_apm_and_failed_init_rollback(monkeypatch):
     target.init_observability = original
     monkeypatch.setitem(sys.modules, target.__name__, target)
     monkeypatch.setattr(inject, "_TARGET_MODULES", (target.__name__,))
-    settings = {inject.ENV_APM_ENABLE: "off"}
+    settings = {inject.ENV_APM_ENABLE: "off", inject.ENV_RESOURCE_ID: "auto-id"}
     monkeypatch.setattr(inject, "_load_settings", lambda **kwargs: settings)
     assert not inject.main()
     assert target.init_observability is original
@@ -341,6 +394,7 @@ def test_auto_injection_without_apm_and_failed_init_rollback(monkeypatch):
             kwargs = original.call_args.kwargs
             assert kwargs["additional_span_processors"] == (existing, _execution._processor)
             assert kwargs["span_exporter_override"] is exporter
+            assert _execution._processor._resource == (b"auto-id", b"agent")
         assert load.call_count == 2
     finally:
         if _execution._processor is not None:

@@ -348,7 +348,9 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
                     existing = tuple(kwargs.get("additional_span_processors", ()))
                     if not any(isinstance(p, AgentSightSpanProcessor) for p in existing):
                         if processor is None or processor.closed:
-                            processor = created = AgentSightSpanProcessor(marker_path)
+                            processor = created = AgentSightSpanProcessor(
+                                marker_path, resource_id=agent_id, resource_type=resource_type
+                            )
                         if processor.available:
                             kwargs["additional_span_processors"] = (*existing, processor)
                 except Exception as exc:
