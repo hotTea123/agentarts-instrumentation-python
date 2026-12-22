@@ -4,11 +4,17 @@
 import asyncio
 import contextvars
 import ctypes
+import functools
 import gc
+import io
 import os
+import pickle
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
+import aiofiles
+import aiofiles.os
 import pytest
 from agentarts_instrumentation.openjiuwen import _execution, agentsight
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
@@ -157,6 +163,111 @@ def test_exact_binding_and_parallel_slices(runtime):
         (int.from_bytes(t, "big"), int.from_bytes(s, "big")) for _, t, s, _ in marker.bound
     }
     assert not processor._live
+
+
+def test_aiofiles_only_selects_the_submitting_tool(runtime, tmp_path, monkeypatch):
+    marker, processor, exporter = runtime
+    business = contextvars.ContextVar("business", default=None)
+    seen = {}
+
+    def observe(path, operation):
+        seen.setdefault(path, []).append((operation, marker.current(), business.get()))
+
+    class File(io.FileIO):
+        def write(self, data):
+            observe(self.name, "write")
+            return super().write(data)
+
+        def read(self, size=-1):
+            observe(self.name, "read")
+            return super().read(size)
+
+        def __exit__(self, *args):
+            observe(self.name, "exit")
+            return super().__exit__(*args)
+
+    def open_file(path, mode, **kwargs):
+        observe(path, "open")
+        return File(path, mode)
+
+    monkeypatch.setattr(aiofiles.threadpool, "sync_open", open_file)
+
+    async def invoke():
+        loop = asyncio.get_running_loop()
+        owner = id(asyncio.current_task())
+        sid = get_current_tool_span().get_span_context().span_id.to_bytes(8, "big")
+        path = tmp_path / sid.hex()
+        business.set("private")
+        async with aiofiles.open(path, "w+b") as f:
+            assert await f.write(b"data") == 4
+            await f.seek(0)
+            assert await f.read() == b"data"
+        assert seen[path] == [
+            (op, (owner, owner, sid, 3), None) for op in ("open", "write", "read", "exit")
+        ]
+        # The exact same callable submitted by application code stays isolated.
+        other = path.with_suffix(".plain")
+        f = await loop.run_in_executor(None, functools.partial(open_file, other, "wb"))
+        f.close()
+        assert seen[other] == [("open", None, None)]
+        assert await loop.run_in_executor(None, contextvars.Context().run, marker.current) is None
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        await asyncio.gather(tool(invoke).invoke({}), tool(invoke).invoke({}))
+        assert await loop.run_in_executor(None, marker.current) is None
+
+    asyncio.run(main())
+    assert len(exporter.get_finished_spans()) == len(marker.bound) == len(marker.released) == 2
+    assert not processor._live
+
+
+def test_aiofiles_failure_and_queued_work_after_cancel(runtime):
+    marker, processor, _ = runtime
+    release = threading.Event()
+    queued = []
+
+    def fail():
+        assert marker.current()[-1] == 3
+        raise OSError("read failed")
+
+    async def invoke():
+        with pytest.raises(OSError, match="read failed"):
+            await aiofiles.base.wrap(fail)(executor=pool)
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(pool, marker.current) is None
+        pool.submit(release.wait, 5)
+        queued.append(asyncio.create_task(aiofiles.base.wrap(marker.current)(executor=pool)))
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError
+
+    async def main():
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await tool(invoke).invoke({})
+            assert not processor._live
+        finally:
+            release.set()
+        assert await queued[0] is None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        asyncio.run(main())
+
+
+def test_aiofiles_preserves_serializable_jobs(runtime, tmp_path):
+    class SerializingPool(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            pickle.dumps((fn, args, kwargs))
+            return super().submit(fn, *args, **kwargs)
+
+    async def invoke():
+        pool = SerializingPool(max_workers=1)
+        asyncio.get_running_loop().set_default_executor(pool)
+        for executor in (pool, None):
+            assert await aiofiles.os.stat(tmp_path, executor=executor) == tmp_path.stat()
+
+    asyncio.run(tool(invoke).invoke({}))
 
 
 def test_nested_error_and_cancel_release_before_next_io(runtime):

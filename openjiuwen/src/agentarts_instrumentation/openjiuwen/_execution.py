@@ -12,7 +12,9 @@ import contextvars
 import functools
 import inspect
 import logging
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 _lock = threading.Lock()
@@ -21,6 +23,7 @@ _originals = []
 _local = threading.local()
 _call = contextvars.ContextVar("agentsight_call", default=None)
 _LOG = logging.getLogger(__name__)
+_AIOFILES_SUBMITTERS = {"aiofiles.threadpool", "aiofiles.threadpool.utils", "aiofiles.base"}
 
 
 def supported(task):
@@ -61,16 +64,24 @@ def _executor(original):
         proc = _processor
         if proc is None or not proc.available:
             return original(loop, executor, func, *args)
-        # asyncio.to_thread submits partial(ctx.run, func, ...). Do not
-        # propagate into plain run_in_executor jobs with no copied context.
         try:
             run = func.func if isinstance(func, functools.partial) else func
             context = getattr(run, "__self__", None)
-            binding = (
-                proc._current(context)
-                if isinstance(context, contextvars.Context) and run == context.run
-                else None
-            )
+            if isinstance(context, contextvars.Context) and run == context.run:
+                # The explicit Context (including an empty one) takes precedence.
+                binding = proc._current(context)
+            else:
+                # aiofiles submits open, file methods and __exit__ without a
+                # Context. Select only the tool marker for its own thread jobs.
+                binding = proc._current()
+                if binding is not None:
+                    caller = sys._getframe(1).f_globals.get("__name__")
+                    pool = executor if executor is not None else loop._default_executor
+                    # Subclasses such as InterpreterPoolExecutor can serialize jobs.
+                    if caller not in _AIOFILES_SUBMITTERS or (
+                        pool is not None and type(pool) is not ThreadPoolExecutor
+                    ):
+                        binding = None
         except Exception:
             binding = None
         if binding is None:

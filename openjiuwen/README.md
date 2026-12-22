@@ -109,9 +109,19 @@ ID 和类型上限分别为 255 和 63 字节，含 NUL、编码非法或超长�
 
 每个进程注册一次，随 Jiuwen 观测关闭。启用时 SDK 在进程内包装 Jiuwen 的工具创建、
 `asyncio.Handle._run` 和 `BaseEventLoop.run_in_executor`，在任务恢复、让出及
-`asyncio.to_thread` 的执行边界切换关联。已结束的工具不会被复制的上下文重新激活。
-适用范围为标准 asyncio 默认调度，未覆盖 uvloop、eager 任务、任意同步 `Context.run`
-或不复制上下文的线程池调用。Python 层的私有调度
+`asyncio.to_thread` 的执行边界切换关联。显式提交的 `Context.run` 使用指定上下文。
+已结束的工具不会被复制的上下文或排队中的任务重新激活。
+
+Jiuwen 文件工具使用的 `aiofiles` 默认不复制上下文。探针对 `aiofiles.threadpool`、
+`aiofiles.threadpool.utils` 和 `aiofiles.base` 直接提交到标准 `ThreadPoolExecutor`
+的任务单独传递工具标记，覆盖打开、读写及退出时的缓冲写入。支持默认和显式指定的
+标准线程池，其他执行器及线程池子类保持原调用方式。
+执行结束后清除标记，不复制业务的 `ContextVar`。普通 `run_in_executor` 调用未显式
+传递上下文时仍不关联。该识别依赖直接调用方，在 `aiofiles` 升级或增加调度包装后
+需复测。无法识别时按普通线程池调用处理。
+
+适用范围为标准 asyncio 默认调度，未覆盖 uvloop、eager 任务或任意同步
+`Context.run`。Python 层的私有调度
 接口随版本可能变化，升级解释器时仍需验证。采集端不再依赖 CPython 私有 ELF 符号或
 Build ID。应当先确认采集端 `target_state=3`、`adaptation_method=3`，再发起工具调用。
 
